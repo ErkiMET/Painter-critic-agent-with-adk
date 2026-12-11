@@ -137,7 +137,7 @@ def _draw(tool_context: ToolContext, name: str, color: str, paint, done: str, cl
     if not name or not name.strip():
         return "Error: name is required, e.g. 'tower' or 'gull_1'."
     try:
-        rgb = ImageColor.getrgb(color)
+        rgb = ImageColor.getrgb(color.strip())
     except ValueError:
         return f"Error: invalid color '{color}'. Use a hex like '#ff8800' or a name like 'navy'."
     sid, name = tool_context.session.id, name.strip()
@@ -154,7 +154,8 @@ def _apply(sid: str, before: Image.Image, done: str) -> str:
     _rerender(sid)
     n = _diff(before, get_canvas(sid))
     if n == 0:
-        return (f"{done} 0 pixels changed: that area already had this color. "
+        return (f"{done} 0 pixels changed: that area already had this color, or the shape fell outside the "
+                "object's first filled shape and was clipped (use a new object name for parts that stick out). "
                 "Check the ruler and the image for where the target really is.")
     return f"{done} {n} pixels changed."
 
@@ -165,7 +166,7 @@ def delete_object(name: str, tool_context: ToolContext) -> str:
     Args:
         name: Name of the object to remove, e.g. 'gull_3'.
     """
-    sid = tool_context.session.id
+    sid, name = tool_context.session.id, name.strip()
     objects = _objects.get(sid, {})
     if name not in objects:
         return f"Error: no object named '{name}'. Existing objects: {', '.join(objects) or 'none'}."
@@ -238,6 +239,53 @@ def draw_polygon(name: str, points: list[int], color: str, filled: bool, tool_co
                  f"Drew {'filled' if filled else 'outlined'} {color} polygon with {len(pts)} points.", filled)
 
 
+def draw_polyline(name: str, points: list[int], color: str, width: int, tool_context: ToolContext) -> str:
+    """Draws connected line segments through the given points in one call (e.g. a V-shaped gull or a ridge line).
+
+    Args:
+        name: Object this shape belongs to, e.g. 'tower' or 'gull_1'. The first draw of a name in a round replaces
+            that object; later draws of it this round add details, clipped to its first filled shape.
+        points: Flat list of coordinates [x1, y1, x2, y2, ...], at least 2 points, each 0-199.
+        color: Hex like '#ff8800' or a color name like 'navy'.
+        width: Line thickness in pixels, 1-20.
+    """
+    if len(points) < 4 or len(points) % 2:
+        return "Error: points must be a flat list of at least 2 (x, y) pairs, e.g. [130, 35, 136, 40, 142, 35]."
+    pts = [(_c(points[i]), _c(points[i + 1])) for i in range(0, len(points), 2)]
+    w = max(1, min(20, int(width)))
+    return _draw(tool_context, name, color, lambda d, c: d.line(pts, fill=c, width=w, joint="curve"),
+                 f"Drew {color} polyline with {len(pts)} points width {w}.")
+
+
+def draw_gradient(name: str, x1: int, y1: int, x2: int, y2: int, top_color: str, bottom_color: str,
+                  tool_context: ToolContext) -> str:
+    """Fills the box (x1, y1)-(x2, y2) with a vertical gradient from top_color to bottom_color, e.g. a sunset sky or sea.
+
+    Args:
+        name: Object this shape belongs to, e.g. 'sky' or 'sea'. The first draw of a name in a round replaces
+            that object; later draws of it this round add details on top.
+        x1, y1, x2, y2: Box corners, 0-199.
+        top_color: Color of the top row. Hex like '#ff8800' or a color name like 'navy'.
+        bottom_color: Color of the bottom row, same format.
+    """
+    try:
+        bottom = ImageColor.getrgb(bottom_color.strip())
+    except ValueError:
+        return f"Error: invalid color '{bottom_color}'. Use a hex like '#ff8800' or a name like 'navy'."
+    box = _box(x1, y1, x2, y2)
+    span = max(1, box[3] - box[1])
+
+    def paint(d, c):
+        if isinstance(c, int):  # object_list renders a single-ink mask
+            d.rectangle(box, fill=c)
+            return
+        for y in range(box[1], box[3] + 1):
+            t = (y - box[1]) / span
+            d.line([box[0], y, box[2], y], fill=tuple(round(a + (b - a) * t) for a, b in zip(c[:3], bottom[:3])))
+
+    return _draw(tool_context, name, top_color, paint, f"Drew {top_color} -> {bottom_color} gradient in {box}.")
+
+
 def fill_background(name: str, color: str, tool_context: ToolContext) -> str:
     """Fills the whole canvas with one color as a background object (e.g. name 'sky'). Use it first; later objects are drawn over it.
 
@@ -250,4 +298,5 @@ def fill_background(name: str, color: str, tool_context: ToolContext) -> str:
                  f"Filled background with {color}.")
 
 
-DRAWING_TOOLS = [draw_rectangle, draw_ellipse, draw_line, draw_polygon, fill_background, delete_object]
+DRAWING_TOOLS = [draw_gradient, draw_rectangle, draw_ellipse, draw_line, draw_polyline, draw_polygon, fill_background,
+                 delete_object]

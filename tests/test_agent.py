@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from google.adk.models.llm_request import LlmRequest
 from PIL import Image
 
-from painter_critic import agent, canvas
+from painter_critic import agent, canvas, prompts
 
 
 def ctx(sid, state):
@@ -82,6 +82,8 @@ def route_after(state):
 
 def test_passing_score_ends_run():
     assert route_after({"round": 5, "critique": "Score: 6/10 earlier... Score: 8/10"}) == "end"
+    assert route_after({"round": 5, "critique": "**Score:** 8/10"}) == "end"
+    assert route_after({"round": 5, "critique": "**Score**: 8.5/10"}) == "end"
 
 
 def test_low_score_continues():
@@ -98,6 +100,36 @@ def test_reverted_round_continues():
 
 def test_missing_score_continues():
     assert route_after({"round": 4, "critique": "Looks great."}) == "continue"
+
+
+def test_painter_has_new_tools():
+    names = [tool.__name__ for tool in agent.painter.tools]
+    assert "draw_gradient" in names and "draw_polyline" in names
+
+
+def test_painter_instruction_budget_order_and_naming():
+    text = prompts.PAINTER_INSTRUCTION
+    assert "at most 16 tool calls in round 1" in text and "at most 10 tool calls in later rounds" in text
+    assert text.index("sky (") < text.index("sun (") < text.index("sea (")
+    assert "own name" in text and "lantern (" in text and "cap (" in text
+
+
+def test_painter_gets_object_list_when_non_empty():
+    c = ctx("p8", {"round": 1})
+    req1 = LlmRequest()
+    agent.inject_canvas(c, req1)
+    assert "Objects on the canvas" not in " ".join(p.text for p in req1.contents[-1].parts if p.text)
+    canvas.draw_rectangle("tower", 40, 40, 60, 120, "white", True, c)
+    c.state["round"] = 2
+    req2 = LlmRequest()
+    agent.inject_canvas(c, req2)
+    texts = " ".join(p.text for p in req2.contents[-1].parts if p.text)
+    assert "Objects on the canvas" in texts and "tower: x 40-60, y 40-120" in texts
+
+
+def test_critic_caps_flat_shapes():
+    text = prompts.CRITIC_INSTRUCTION
+    assert "flat" in text and "at most 7" in text
 
 
 def test_critic_gets_object_list():

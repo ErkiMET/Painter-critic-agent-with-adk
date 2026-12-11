@@ -9,6 +9,7 @@ import os
 import re
 from pathlib import Path
 
+from dotenv import load_dotenv
 from google.adk.agents import LlmAgent
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.models.lite_llm import LiteLlm
@@ -23,9 +24,10 @@ from .prompts import CRITIC_INSTRUCTION, NO_CHANGE_NOTICE, PAINTER_INSTRUCTION
 MAX_ROUNDS = 30
 STOP_SCORE = 8
 MODEL_SCALE = 4  # images reach the model as 800x800 plus a ruler margin; the canvas itself stays 200x200
-SCORE_RE = re.compile(r"score:\s*(\d+(?:\.\d+)?)\s*/\s*10", re.IGNORECASE)
+SCORE_RE = re.compile(r"score\*{0,2}:\*{0,2}\s*(\d+(?:\.\d+)?)\s*/\s*10", re.IGNORECASE)
 OUTPUT_DIR = Path(__file__).resolve().parent.parent / "outputs"
 
+load_dotenv(Path(__file__).resolve().parent / ".env")
 API_KEY = os.environ.get("LEHMUS_API_KEY")
 if not API_KEY:
     raise RuntimeError("LEHMUS_API_KEY is not set. Put it in painter_critic/.env (see .env.example).")
@@ -47,11 +49,16 @@ def inject_canvas(callback_context: CallbackContext, llm_request: LlmRequest):
     # Only on the first model call of a turn; follow-ups after tool calls skip it to save vision cost.
     if any(p.function_response for c in llm_request.contents for p in (c.parts or [])):
         return None
-    llm_request.contents.append(types.Content(role="user", parts=[
+    sid = callback_context.session.id
+    parts = [
         types.Part(text=f"Current canvas, round {callback_context.state['round']} "
                         f"(shown at {MODEL_SCALE}x zoom; the ruler numbers are canvas coordinates 0-199):"),
-        types.Part.from_bytes(data=canvas_png(callback_context.session.id, MODEL_SCALE), mime_type="image/png"),
-    ]))
+        types.Part.from_bytes(data=canvas_png(sid, MODEL_SCALE), mime_type="image/png"),
+    ]
+    objs = object_list(sid)
+    if objs != "(no objects)":
+        parts.append(types.Part(text=f"Objects on the canvas, back to front (name: bounding box):\n{objs}"))
+    llm_request.contents.append(types.Content(role="user", parts=parts))
     return None
 
 

@@ -130,6 +130,52 @@ def test_delete_object():
     assert "Existing objects: none" in canvas.delete_object("gull_9", c)
 
 
+def test_gradient_blends_top_to_bottom():
+    assert "Error" not in canvas.draw_gradient("sky", 0, 0, 199, 99, "#000000", "#ffffff", ctx("g1"))
+    img = canvas.get_canvas("g1")
+    assert img.getpixel((50, 0)) == (0, 0, 0) and img.getpixel((50, 99)) == (255, 255, 255)
+    assert 0 < img.getpixel((50, 50))[0] < 255
+    assert img.getpixel((50, 100)) == (255, 255, 255) and img.getpixel((50, 98)) != (255, 255, 255)
+    assert canvas.object_list("g1") == "sky: x 0-199, y 0-99"
+
+
+def test_gradient_zero_height_draws_one_row():
+    assert "Error" not in canvas.draw_gradient("line", 0, 50, 199, 50, "red", "blue", ctx("g2"))
+    assert canvas.get_canvas("g2").getpixel((10, 50)) == (255, 0, 0)
+    assert canvas.object_list("g2") == "line: x 0-199, y 50-50"
+
+
+def test_gradient_invalid_bottom_color_leaves_canvas_unchanged():
+    before = canvas.canvas_png("g3")
+    result = canvas.draw_gradient("sky", 0, 0, 199, 99, "orange", "notacolor", ctx("g3"))
+    assert "Error" in result and "notacolor" in result
+    assert canvas.canvas_png("g3") == before and canvas.object_list("g3") == "(no objects)"
+
+
+def test_polyline_draws_v_gull_in_one_call():
+    assert "Error" not in canvas.draw_polyline("gull_1", [130, 35, 136, 40, 142, 35], "black", 2, ctx("p1"))
+    img = canvas.get_canvas("p1")
+    assert img.getpixel((133, 37)) == (0, 0, 0) and img.getpixel((139, 37)) == (0, 0, 0)
+
+
+def test_polyline_clamps_points():
+    canvas.draw_polyline("ridge", [-50, 100, 100, 100, 300, 100], "black", 1, ctx("p2"))
+    img = canvas.get_canvas("p2")
+    assert img.getpixel((0, 100)) == img.getpixel((199, 100)) == (0, 0, 0)
+
+
+def test_polyline_rejects_bad_points():
+    for points in ([10, 20], [10, 20, 30]):
+        result = canvas.draw_polyline("gull_1", points, "black", 2, ctx("p3"))
+        assert "Error" in result and "(x, y)" in result
+    assert canvas.object_list("p3") == "(no objects)"
+
+
+def test_new_tools_registered():
+    names = [tool.__name__ for tool in canvas.DRAWING_TOOLS]
+    assert "draw_gradient" in names and "draw_polyline" in names and len(names) == 8
+
+
 def test_restore_undoes_deletion():
     c = ctx("o7")
     canvas.draw_rectangle("gull_2", 10, 10, 20, 20, "red", True, c)
@@ -137,3 +183,16 @@ def test_restore_undoes_deletion():
     canvas.delete_object("gull_2", c)
     assert canvas.restore("o7")
     assert "gull_2" in canvas.object_list("o7") and canvas.get_canvas("o7").getpixel((15, 15)) == (255, 0, 0)
+
+
+def test_clipped_shape_reports_clipping_hint():
+    c = ctx("o8")
+    canvas.draw_rectangle("lantern", 45, 35, 55, 45, "yellow", True, c)
+    result = canvas.draw_polygon("lantern", [40, 34, 50, 20, 60, 34], "black", True, c)
+    assert "0 pixels changed" in result and "clipped" in result
+
+
+def test_whitespace_color_and_delete_name_trimmed():
+    c = ctx("o9")
+    assert "Error" not in canvas.draw_gradient("sky", 0, 0, 10, 10, " #ff8800 ", " navy ", c)
+    assert "Deleted 'sky'" in canvas.delete_object(" sky ", c)

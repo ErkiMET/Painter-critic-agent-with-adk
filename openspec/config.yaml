@@ -1,32 +1,24 @@
 schema: spec-driven
 
-# Project context (optional)
-# Add only constraints that should guide OpenSpec artifacts and workflows.
-# Include constraints an agent cannot infer by reading the code.
-# Keep general project documentation and discoverable codebase facts out.
-# Example:
-#   context: |
-#     Designs and tasks must cover Windows, macOS, and Linux
-#     Write all artifacts in Spanish
+context: |
+  Follow ~/.gemini/GEMINI.md for model routing, naming, and public contract documentation.
+  Reference CODEBASE.md and ARCHITECTURE.md for existing module boundaries and repo conventions.
 
-# Per-artifact rules (optional)
-# Add custom rules for specific artifacts.
-# Example:
-#   rules:
-#     proposal:
-#       - Keep proposals under 500 words
-#       - Always state what is out of scope
-#     tasks:
-#       - Break tasks into chunks of max 2 hours
+rules:
+  proposal:
+    - List affected modules, explicit non-goals, and flag if architectural risk warrants Gemini 4 Carbon instead of Argon.
 
-# Per-operation guidance (optional)
-# Add advisory guidance for how apply and archive work should be conducted.
-# This is separate from artifact rules above.
-# Example:
-#   operations:
-#     apply:
-#       guidance:
-#         - Keep test summaries concise
-#     archive:
-#       guidance:
-#         - Summarize the archive outcome before finishing
+  specs:
+    - Define verifiable preconditions, post-conditions, empty/absent states, invariants, and explicit error/failure conditions suitable for an independent git-diff audit.
+
+  design:
+    - Lock shared types, interfaces, schemas, and API contracts up front for Wave 1.
+    - Document edge cases, aliasing/mutation hazards, concurrency assumptions, and fail-fast error contracts.
+    - Confirm file-level decoupling so concurrent Wave 2 tasks never edit the same file.
+
+  tasks:
+    - 'Group tasks into "## Wave 1: Shared Contracts", "## Wave 2: Parallel Implementation", and "## Wave 3: Integration & Verification".'
+    - Wave 1 MUST include full idiomatic contract documentation on every new or modified public interface, type, and function/method.
+    - 'Every Wave 2 task MUST declare exclusive file ownership, e.g., "- [ ] 2.1 Implement token validator [owns: src/auth/tokenValidator.ts, tests/auth/tokenValidator.test.ts]".'
+    - Never assign the same file to multiple Wave 2 tasks; keep tasks atomic (1–3 files) and mark boilerplate or isolated unit-test tasks for Hydrogen workers.
+    - Wave 3 MUST include running build/lint/tests, auditing naming and public contract docs, and updating CODEBASE.md/ARCHITECTURE.md (max 120 lines each) if layout or boundaries changed.

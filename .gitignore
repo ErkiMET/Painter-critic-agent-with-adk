@@ -2,6 +2,8 @@
 .env
 .env.*
 !.env.example
+Assignment.txt
+assignment.md
 
 # Python / uv
 .venv/
