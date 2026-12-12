@@ -157,7 +157,7 @@ Each run tested a concrete change against what broke in the previous run:
   | Run 11 | ![Run 11 start (round 1)](outputs/run11/round_001.png) | ![Run 11 end (round 19)](outputs/run11/round_019.png) |
   | Run 12 | ![Run 12 start (round 1)](outputs/run12/round_001.png) | ![Run 12 end (round 7)](outputs/run12/round_007.png) |
 
-- **Run 13** (`outputs/run13/`, copied from ADK session artifacts; gradients, polylines, 16/10 calls, back-to-front + flat cap):
+- **Run 13** (`outputs/run13/`, gradients, polylines, 16/10 calls, back-to-front + flat cap):
   - *Observed:* Hypothesis held—stopped at round 10 with `Score: 8/10` (`7, 6, 7, 7, 7, 7, 7, 7, 7, 8`; 1 revert in round 6). Round 1 built the full layered scene (sky gradient, half sun cut by horizon, tapered striped tower, separate lantern and dark cap, layered rocks, 2 V-gulls). Rounds 4–9 stalled at `7/10` because the Critic saw low-contrast gradients as `"flat solid colors"`, until round 10 boosted gradient contrast (`#ff4500`→`#ffcc00` sky, `#4169e1`→`#000080` sea), resolving `Problems: none` and producing the cleanest image of all runs.
 
   | Start (round 1) | End (round 10) |
