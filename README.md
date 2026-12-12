@@ -159,28 +159,7 @@ Each run tested a concrete change against what broke in the previous run:
 
 - **Run 13** (`outputs/run13/`, copied from ADK session artifacts; gradients, polylines, 16/10 calls, back-to-front + flat cap):
   - *Observed:* Hypothesis held—stopped at round 10 with `Score: 8/10` (`7, 6, 7, 7, 7, 7, 7, 7, 7, 8`; 1 revert in round 6). Round 1 built the full layered scene (sky gradient, half sun cut by horizon, tapered striped tower, separate lantern and dark cap, layered rocks, 2 V-gulls). Rounds 4–9 stalled at `7/10` because the Critic saw low-contrast gradients as `"flat solid colors"`, until round 10 boosted gradient contrast (`#ff4500`→`#ffcc00` sky, `#4169e1`→`#000080` sea), resolving `Problems: none` and producing the cleanest image of all runs.
-  - *Next:* Repeated the exact same code in Run 14 to test run-to-run consistency.
 
   | Start (round 1) | End (round 10) |
   |-----------------|----------------|
   | ![Run 13 start (round 1)](outputs/run13/round_001.png) | ![Run 13 end (round 10)](outputs/run13/round_010.png) |
-
-- **Run 14** (`outputs/round_001.png`–`outputs/round_030.png`; repeated with nothing changed):
-  - *Observed:* Rounds 1–10 again produced a strong layered scene, but the run hit the 30-round cap with 9 reverts (`8, 17, 18, 20, 22, 23, 25, 26, 30`) and scores stuck at `6–7/10`. In round 20, `draw_polygon("tower")` omitted its required `color` argument and errored, so the next call (`draw_rectangle("tower")` red stripe) became `tower`'s first filled shape and clipped the shaft to a floating 10px red bar; the failed redraw pattern recurred after reverts and left `round_030.png` without a tower shaft.
-  - *Next hypothesis (unimplemented):* If a failed base-shape call prevents subsequent sub-shape draws for that object from creating a broken clipping mask (or rolls back the partial object redraw), an argument typo won't destroy an existing object.
-
-  | Start (round 1) | End (round 30) |
-  |-----------------|----------------|
-  | ![Run 14 start (round 1)](outputs/round_001.png) | ![Run 14 end (round 30)](outputs/round_030.png) |
-
-### Summary: what went well vs. what went wrong
-
-- **What went well:**
-  - **Reliable loop & bounded context:** State-driven turns (`include_contents="none"`) and per-round PNG saving worked across all 14 runs, and once orchestration moved to ADK `Workflow` with code-gated `Score: N/10` stopping (Runs 11–14), the loop ran cleanly up to 30 rounds without the `stop_drawing` hangs seen in Run 2.
-  - **Grounded multimodal vision:** 4× nearest-neighbour upscaling, the 0–199 coordinate ruler, `BEFORE`/`AFTER` image pairs, and measured `changed_pixels` eliminated blur-induced hallucinations (Run 4), out-of-bounds 800px coordinates (Run 5), and false "identical" reverts (Run 5).
-  - **Object-based back-to-front rendering:** Named objects, `draw_gradient`, `draw_polyline`, and back-to-front ordering eliminated leftover redraw fragments (Runs 9–14), kept element counts exact, and enabled full layered scenes from round 1 onward (Runs 13–14).
-  - **Best result (Run 13):** Visibly improved from round 1 to round 10 (natural rock layering, stronger sky/sea gradients, refined gulls) and stopped cleanly at `8/10`.
-- **What went wrong / remaining weaknesses:**
-  - **First-shape clipping fragility (still open in `canvas.py`):** Because `objects[name]` is initialized on the first *valid* call in a round, if the base shape call fails validation (e.g., missing `color` on `draw_polygon("tower")` in Run 14 round 20), the next detail call (`draw_rectangle`) becomes the clipping base and collapses the object.
-  - **Subtle-change blindness:** Gemma 4 31B misses low-contrast gradients (stalling Run 13 for 6 rounds) and small pixel edits on a 200×200 canvas, leading to repeated zero-progress rounds or reverts even with `NO_CHANGE_NOTICE`.
-  - **High run-to-run variance:** Identical prompts and tools produced the best result in Run 13 (10 rounds, `8/10`, 1 revert) and hit the 30-round cap with 9 reverts in Run 14.
