@@ -45,15 +45,23 @@ The layout part was added after run 10 (see Observations); runs 1–10 used only
 
 ## Design
 
-**Approach & design pattern (why `Workflow`).** The system uses an iterative **Generator–Critic (refinement loop)** pattern with two distinct `LlmAgent` roles:
-- **Painter** (`painter`): sees the current canvas image (plus the named object list from round 2 onward) and the Critic's latest feedback, then calls drawing tools to create or refine the 200×200 PNG.
-- **Critic** (`critic`): receives both the BEFORE and AFTER rendered images each round, evaluates visual progress against a structured rubric (element counts, strengths, problems, 1–2 concrete next steps, and `Score: N/10`), and can call `revert_round` if a round degraded the image.
+- **Pattern & orchestration (`Workflow`)**: Uses an iterative **Generator–Critic** loop (`START -> painter -> critic -> next_round -> done / painter`) implemented as an ADK `Workflow` graph rather than `LoopAgent` (deprecated in ADK 2.14.1) for explicit conditional routing. Stops when the Critic's `Score: N/10` reaches `>= 8` (from round 3 onward, without a revert) or at `MAX_ROUNDS = 30`.
+- **Agents & context**:
+  - **Painter (`LlmAgent`)**: Sees the current canvas image (plus named objects and bounding boxes) and the Critic's latest `{critique}`, then calls drawing tools to refine the 200×200 PNG.
+  - **Critic (`LlmAgent`)**: Sees both `BEFORE` and `AFTER` images plus the exact changed-pixel count, evaluates against an anchored rubric, and can call `revert_round` if a round degraded the image.
+  - **Stateless turns (`include_contents="none"`)**: Both agents build their prompt from `{round}`, `{critique}`, and the current images rather than carrying 30 rounds of chat history, keeping token usage flat and preventing old mistakes from biasing later rounds.
+- **Vision & canvas**:
+  - **4× upscaling + ruler**: Model images are upscaled to 800×800 (`MODEL_SCALE = 4`, nearest-neighbour) with a 40px coordinate ruler margin (0–199). Why: on a raw 200×200 image, the vision model's internal resizing blurred edges and made the Painter miss small targets; nearest-neighbour upscaling preserves sharp pixels, while the ruler lets both agents read and target exact 0–199 coordinates without confusing the zoomed image for an 800×800 canvas.
+  - **Object-based back-to-front canvas**: Shapes belong to named objects (`sky`, `tower`, `gull_1`, etc.) rendered back-to-front from large background layers (sky, sea) to foreground details. Why: early unlayered runs produced vague "move blocks" critiques and leftover fragments when redrawing; named objects let the Critic point to specific elements, redrawing a name replaces the whole object cleanly, and back-to-front ordering lets later layers overlap earlier ones naturally (e.g., the sea cutting the half-sun on the horizon).
+  - **Snapshots, pixel deltas & revert**: The canvas is snapshotted before each Painter turn so the Critic can compare `BEFORE` vs `AFTER`, see the measured `changed_pixels` count, and call `revert_round` if a round got worse. Why: seeing only the latest image left the Critic unable to tell whether a round actually improved or even changed pixels (causing false "identical" reverts or compounding broken edits); snapshotting and reverting keep bad rounds from polluting the next turn.
 
-```
-START -> painter -> critic -> next_round --"end" (score >= 8 or round 30)--> done
-            ^                         |
-            '-------"continue"--------'
-```
+### Tools
+
+- **Painter (`DRAWING_TOOLS` in `painter_critic/canvas.py`)**: Thin ADK tool wrappers around Pillow (`PIL`) exposing 8 tools: `draw_gradient`, `draw_rectangle`, `draw_ellipse`, `draw_line`, `draw_polyline`, `draw_polygon`, `fill_background`, and `delete_object`.
+  - **Why coarse shape primitives (and `draw_gradient` / `draw_polyline`)**: Each call paints an entire region or multi-segment path instead of pixels, so a full 200×200 scene fits inside the 16-call (round 1) / 10-call (later rounds) budget while still supporting smooth sunset gradients and single-call V-shaped seagulls.
+  - **Why object-scoped drawing, clipping & `delete_object`**: Redrawing an object replaces it cleanly without fragments, follow-up shapes clip to the object's first filled shape (so stripes never bleed outside a tapered tower), and `delete_object` removes extras cleanly instead of painting background colors over them.
+  - **Why text errors & pixel-change counts**: Invalid arguments return readable error messages so the model can self-correct instead of crashing, and every call returns how many pixels changed so the Painter knows immediately when a draw had 0 visible effect.
+- **Critic (`revert_round` in `painter_critic/agent.py`)**: The Critic's only tool restores the `BEFORE` snapshot when `AFTER` is worse than the previous round, preventing regressions from compounding across rounds.
 
 | File | Role |
 |------|------|
@@ -61,60 +69,118 @@ START -> painter -> critic -> next_round --"end" (score >= 8 or round 30)--> don
 | `painter_critic/canvas.py` | Per-session Pillow canvas and the 8 drawing tools |
 | `painter_critic/prompts.py` | Subject prompt and agent instructions |
 
-**Why ADK `Workflow` instead of `LoopAgent` or a Python loop.** Rounds are orchestrated entirely by ADK's native `Workflow` graph (no manual Python `for` loop). `Workflow` was chosen over `LoopAgent` because `LoopAgent` is deprecated in ADK 2.14.1, and `Workflow` gives explicit conditional routing via `next_round`. ADK's built-in `exit_loop` tool works by setting `escalate`, which only `LoopAgent` listens for, so inside a `Workflow` it does nothing. An earlier `stop_drawing` tool (setting `route = "stop"`) was dropped because the model called it at 6/10, ignoring the rubric. Now `next_round` reads the Critic's `Score: N/10` line and routes to `done` or back to `painter`, enforcing the 30-round cap.
-
-This still meets the rule "stop when the Critic says stop, or after 30 rounds": the Critic's stop signal is its `Score: N/10` line, and its instruction tells it that 8 or more ends the run. Code only reads that verdict and applies the threshold the instruction already states (round ≥ 3, score ≥ 8, no revert). It never stops a run the Critic scored below 8, apart from the 30-round cap.
-
-**Vision.** A `before_model_callback` attaches the canvas as an inline PNG, which LiteLLM sends as an OpenAI `image_url`. The Painter gets the current canvas on the first model call of its turn (plus the named object list with bounding boxes once objects exist, so it keeps names and alignments consistent across rounds); follow-up calls after a tool result skip it to save vision tokens. The Critic gets two labeled images on every call: BEFORE (the canvas at the start of this round's Painter turn) and AFTER (the canvas now), so it can see whether the round made things better or worse.
-
-Images sent to the models are upscaled 4× to 800×800 with nearest-neighbour scaling (`MODEL_SCALE`). In run 4 the 200×200 image was blurred by the model's own resize, and the Critic kept seeing the sea "cut through" a tower that was intact. They also get a coordinate ruler in a 40px margin (labeled ticks every 20 canvas pixels, never drawn over the canvas): in run 7 the Critic put a stray mark 4–6 pixels off, and the Painter painted the empty spot for 5 rounds. The canvas, the tool coordinates and the saved PNGs stay 200×200. The Painter's image label says it is zoomed and that coordinates are still 0–199; without it, the Painter in run 5 used 800px coordinates. The Critic is also told how many pixels AFTER differs from BEFORE, measured by code, because in run 5 it reverted rounds it wrongly called identical. If the count is 0, it gets a note instead: its last fix had no visible effect, so the problem it reported is probably not there.
-
-**Revert.** The canvas is snapshotted when the Painter's turn starts. If AFTER is worse than BEFORE, the Critic calls `revert_round`, which restores the snapshot; the loop then continues normally. The round's `round_NNN.png` stays as a record of the reverted attempt. The Critic must revert *before* writing its critique: `output_key` saves only the final text of a turn, and text sent alongside a tool call is not final.
-
-**Why the Critic is strict.** In the first run the picture got worse each round while the score rose (6, 7, 8.5). The Critic had to give 2–4 next steps every round, so it invented extras (light beam, sun reflection), and it only saw the current image. Now it scores against an anchored rubric (8 = all subject elements, clean shapes, no stray or extra marks), gives 1–2 next steps that only fix listed problems, and may not ask for elements the subject doesn't mention. The Painter makes at most 16 tool calls in round 1 and 10 in later rounds, and only the requested fixes. Since runs 11–12 looked like flat box diagrams, the rubric also caps flat rendering at 7: a flat solid sky or sea, rocks as one slab, a whole sun floating above the horizon, or stick gulls. This guidance lives in the instructions, not in ADK skills: both agents need it on every turn, and skills are loaded on demand.
-
-**Context.** Both agents use `include_contents="none"`. Each turn's prompt is built from state: `{round}`, the Critic's latest `{critique}` (through `output_key`) and the one current image. This avoids carrying 30 rounds of history.
-
-**Tools.** The tools are `draw_gradient`, `draw_rectangle`, `draw_ellipse`, `draw_line`, `draw_polyline`, `draw_polygon`, `fill_background` and `delete_object`.
-- `draw_gradient` fills a box with a vertical gradient (a sunset sky or sea in one call); `draw_polyline` draws connected segments (one V gull per call). With 6 calls, round 1 of run 12 could not finish the scene.
-- Every shape belongs to a named object (`sky`, `tower`, `gull_1`). The canvas is re-rendered from the ordered object list, so redrawing an object replaces it instead of leaving old pieces behind (run 8 ended with 4 gulls and a shaved tower from such leftovers). Later shapes of an object are clipped to its first filled shape, and the Critic gets the object list to count elements.
-- Each one changes many pixels per call, so a picture takes a few calls, not thousands.
-- They have plain typed arguments, so ADK builds the schema from the signature and docstring.
-- Coordinates are clamped to 0–199, and colors can be hex or names.
-- Errors come back as text, so the model can retry instead of crashing the run.
-- Every result says how many pixels changed. A 0 says the area already had that color, so the Painter can see a miss in the same turn.
-- The Painter is told to draw each object as one outline shape (e.g. a tapered polygon) with details on top, not stacked rectangles; in run 7 the Critic kept calling the tower "a stack of blocks".
-- One name per visual part: only details inside an object's first shape share its name (for example, wide red stripes drawn under `tower` are clipped cleanly to the tapered sides). In run 12 the lantern cap was drawn under `tower` and clipped to a 1px line, so parts that stick out (`lantern`, `cap`, extra boulders) get their own names.
-- Round 1 is drawn back to front: sky, sun (centered on the horizon), sea, rocks, tower, lantern, cap, gulls. Drawing the sea after the sun cuts the sun into a half sun on the horizon.
-
-**Stop rule.** The Critic ends every critique with `Score: N/10`. `next_round` takes the last such line and ends the run only from round 3 onward, with a score of 8 or more, and not in a round the Critic reverted (`revert_round` records `reverted_round`). A missing score means the run continues. To fix an overlap, next steps must redraw the front object instead of painting background over it.
-
-**Logging.** There is no logging code. The web UI's Export session gives the full event log: authors, texts, tool calls and results, and state deltas.
-
 ## Observations
 
-- **Run 1** (`outputs/run1/`, original prompts): round 1 was the best image. The Critic asked for extras the subject never mentioned (light beam, sun reflection, foam), and the Painter added them as clumsy shapes. The score still rose 6 → 7 → 8.5 and the Critic stopped at round 3 on the worst picture.
-- **Run 2** (`outputs/run2/`, strict Critic + revert): no invented extras, honest scores (4–7), and 3 reverts of rounds that broke the lighthouse. The Painter redrew the tower over the old one, leaving fragments (rounds 7–10). The run hung at round 11 because the Critic kept calling `stop_drawing`; fixed by ending its turn on the stop call (`skip_summarization`).
-- **Run 3** (images overwritten by run 4; plus a Painter rule to paint over old shapes before moving them): every round improved the picture (seagulls, lantern cap, cleaner seagulls) and nothing degraded. The Critic stopped at round 4 with 8/10.
-- **Run 4** (`outputs/run4/`, score stop in code + a rubric line "main object cut through = 6 or lower"): stuck at 6/10 for 18 rounds. From about round 8 the Critic kept reporting that the sea cut through the tower's white stripe, but the pixels show a clean tower. The Painter painted white over white, so rounds 13, 14 and 17 are byte-identical. Fixes: the subject-specific rubric line was removed, model images were upscaled, and the Critic now gets the no-change note.
-- **Run 5** (`outputs/run5/`, 800px model images, stopped at round 7): every score 4/10, and the Critic reverted 5 of 6 rounds, calling AFTER "identical" although every round changed pixels. The Painter sometimes used 800px coordinates (y=250–500). Fixes: the Painter's image label states the zoom, and the Critic gets the measured pixel difference.
-- **Run 6** (`outputs/run6/`, zoom label + measured pixel count, stopped at round 5 to start run 7 in the web UI): scores 6, 6, 7, 6. The Painter stayed in 0–199.
-- **Run 7** (`outputs/run7/`): ran to the 30-round cap, scores 4–7 (mostly 6), about 6 reverts. With the measured count there were no false "identical" reverts. The Lehmus endpoint accepted the 800px images: a Critic call with two images used about 1,100 prompt tokens, a Painter call about 1,700. But rounds 23–27 changed 0 pixels in a row: the Critic got the no-change note each time and still asked for the same fix. The lighthouse ended cleaner but with a too-wide base and a stray mark in the sky.
-- **Run 8** (`outputs/run8/`, log in `outputs/conversation_log.json`; ruler, pixel counts in tool results, one-outline-shape rule): the Critic stopped at round 10 with 8/10. Scores 4, 5, 6, 6, 6, 6, 7, 5, 6, 8; no reverts, no tool call that changed 0 pixels, no round without changes. The Painter drew the tower as a tapered polygon with stripes. The ruler did not raise the Critic's prompt tokens (about 1,100–1,150 per call). The rocks became a thin grey strip in the sea rather than a shore, which the Critic accepted.
-- **Run 9** (`outputs/run9/`, object list canvas; no log exported): stopped at round 3, the earliest allowed. No leftovers and exactly 2 gulls, but round 3 had a wide, stubby tower on a flat grey slab and looked worse than round 1.
-- **Run 10** (`outputs/run10/`, `adk run --save_session`): ran 25 rounds with scores 6, 6, 6, 6, 7, 6, 6, 6, 6, 7, 6, 6, 6, 6, 6, 4, 6, 6, 6, 6, 6, 6, 6, 6, 10; no reverts, no leftovers, 2 gulls throughout. With a one-sentence subject the Critic chose a new composition most rounds: the rocks became a flat slab and the tower grew down to the bottom edge before being cut back. It then jumped from 6 to 10 although its previous critique still listed "the rocks are a flat gray block rather than a shore" and the Painter had only darkened them. Fixes: the subject now describes the layout, and a score of 8 or more now requires "Problems: none".
-- **Runs 11–12** (`run11/`, `run12/`, ADK `Workflow` + object list): clean orchestration and no leftover fragments, but flat images: solid orange and blue boxes, a sun floating in front of the horizon (`run11/round_019.png`), and in run 12 a lantern cap clipped away under `tower` (`round_007.png`). Fixes: `draw_gradient` and `draw_polyline`, 16/10 tool calls, back-to-front order, one name per part (separate `lantern` and `cap`), object list shown to the Painter from round 2 onward, and the flat-rendering cap in the rubric.
-- **Run 13** (ADK session artifacts; first run with gradients, polylines, 16/10 tool calls, and the updated rubric): stopped at round 10 with `Score: 8/10` (scores `7, 6, 7, 7, 7, 7, 7, 7, 7, 8`; 1 revert in round 6). Round 1 immediately established the full scene with a sunset sky gradient, half sun cleanly cut by the horizon, tapered red-and-white tower, separate lantern and dark cap, layered rocks, and two V-shaped gulls. Rounds 4–9 stalled at 7/10 because the Critic kept calling the subtle sky/sea gradients "flat solid colors" until round 10 increased the gradient contrast (`#ff4500`→`#ffcc00` sky, `#4169e1`→`#000080` sea), which resolved the critique (`Problems: none`) and produced the cleanest result of all runs.
-- **Run 14** (`outputs/round_001.png`–`outputs/round_030.png`; same code as run 13): hit the 30-round cap with 9 reverts (rounds 8, 17, 18, 20, 22, 23, 25, 26, 30) and scores stuck at 6–7/10. Rounds 1–10 produced a strong scene (gradients, layered rocks, tapered striped tower, glowing half sun, curved gulls). In round 20, while trying to adjust the tower base, the Painter omitted the required `color` argument on `draw_polygon("tower")`; that call errored, so the following `draw_rectangle("tower")` red stripe became the object's first filled shape and clipped the rest of the tower to a floating 10px red bar. Even after `revert_round`, the same failed redraw pattern recurred in later rounds and left the final image (`round_030.png`) missing the lighthouse shaft.
+Each run tested a concrete change against what broke in the previous run:
+
+- **Run 1** (`outputs/run1/`, baseline prompts):
+  - *Observed:* Round 1 produced the best image, then quality degraded. The Critic asked for elements never mentioned in the subject (light beam, sun reflection, foam), the Painter drew them clumsily, and the Critic still inflated scores (`6 → 7 → 8.5`) and stopped at round 3 on the worst picture.
+  - *Hypothesis & change:* If we restrict the Critic to the subject, show both `BEFORE` and `AFTER`, and add `revert_round`, it should stop inventing extras and undo regressions.
+
+  | Start (round 1) | End (round 3) |
+  |-----------------|---------------|
+  | ![Run 1 start (round 1)](outputs/run1/round_001.png) | ![Run 1 end (round 3)](outputs/run1/round_003.png) |
+
+- **Run 2** (`outputs/run2/`, strict Critic + `revert_round`):
+  - *Observed:* Hypothesis held on scoring and scope—no invented extras, honest scores (`4–7`), and 3 reverts of broken lighthouse rounds. However, redrawing the tower painted over old pixels and left fragments (rounds 7–10), and the run hung at round 11 because the Critic kept calling `stop_drawing`.
+  - *Hypothesis & change:* If we end the Critic's turn on `stop_drawing` (`skip_summarization`) and instruct the Painter to paint over old shapes before moving them, the loop shouldn't hang and fragments should disappear.
+
+  | Start (round 1) | End (round 11) |
+  |-----------------|----------------|
+  | ![Run 2 start (round 1)](outputs/run2/round_001.png) | ![Run 2 end (round 11)](outputs/run2/round_011.png) |
+
+- **Run 3** (images overwritten by run 4; `skip_summarization` + paint-over rule):
+  - *Observed:* Hypothesis held—every round improved the image (seagulls, lantern cap, cleaner gulls) with no regressions, and the Critic stopped at round 4 at `8/10`.
+  - *Change before Run 4:* Moved the stop decision into code (`Score: N/10 >= 8`) because the model had called `stop_drawing` prematurely in earlier testing, and added a rubric line `"main object cut through = 6 or lower"`.
+- **Run 4** (`outputs/run4/`, code stop rule + cut-through rubric line):
+  - *Observed:* Stopping worked cleanly, but scores stalled at `6/10` for 18 rounds. From ~round 8 onward, the Critic falsely claimed the sea cut through the tower's white stripe even though the pixels were intact, while the Painter painted white over white (rounds 13, 14, and 17 were byte-identical).
+  - *Hypothesis & change:* The vision model's internal resizing of 200×200 images was blurring thin stripes, and the subject-specific rubric line primed false alarms. If we upscale model images 4× to 800×800 (`MODEL_SCALE`), remove that rubric line, and inject a no-change note when `BEFORE == AFTER`, the Critic should stop hallucinating cut-through defects and zero-diff loops.
+
+  | Start (round 1) | End (round 19) |
+  |-----------------|----------------|
+  | ![Run 4 start (round 1)](outputs/run4/round_001.png) | ![Run 4 end (round 19)](outputs/run4/round_019.png) |
+
+- **Run 5** (`outputs/run5/`, 800px model images + no-change note, stopped at round 7):
+  - *Observed:* Cut-through hallucinations disappeared, but every round scored `4/10` and the Critic reverted 5 of 6 rounds claiming `AFTER` was "identical" despite real pixel changes. Meanwhile the Painter sometimes used 800px coordinates (`y=250–500`).
+  - *Hypothesis & change:* Without explicit coordinate bounds or pixel measurements, the Painter mistakes the zoomed image for 800×800 and the Critic guesses pixel changes. If we label the Painter's image with the zoom factor (`0–199` coordinates) and give the Critic a code-measured `changed_pixels` count, coordinates should stay in bounds and false "identical" reverts should stop.
+
+  | Start (round 1) | End (round 8) |
+  |-----------------|---------------|
+  | ![Run 5 start (round 1)](outputs/run5/round_001.png) | ![Run 5 end (round 8)](outputs/run5/round_008.png) |
+
+- **Run 6** (`outputs/run6/`, zoom label + measured pixel count, stopped at round 5 to switch to web UI):
+  - *Observed:* Hypothesis held on coordinates—the Painter stayed in `0–199` (scores `6, 6, 7, 6`).
+  - *Next:* Repeated the run with nothing changed to complete a full web-UI run.
+
+  | Start (round 1) | End (round 5) |
+  |-----------------|---------------|
+  | ![Run 6 start (round 1)](outputs/run6/round_001.png) | ![Run 6 end (round 5)](outputs/run6/round_005.png) |
+
+- **Run 7** (`outputs/run7/`, repeated with nothing changed):
+  - *Observed:* Measured `changed_pixels` eliminated false "identical" reverts, and 800px images kept reasonable token cost (~1,100 Critic / ~1,700 Painter prompt tokens). Still, the run hit the 30-round cap (`4–7`, ~6 reverts): rounds 23–27 changed 0 pixels in a row, with the Critic repeating the same 4–6px fix despite the no-change note, leaving a too-wide tower base and a stray sky mark.
+  - *Hypothesis & change:* Guessing positions off an unlabeled border causes small misses, and stacked rectangles yield blocky shapes. If we add a 40px coordinate ruler margin, return changed pixel counts on every Painter tool call, and require drawing each object as one outline shape, targeting should become accurate and 0-pixel misses should self-correct immediately.
+
+  | Start (round 1) | End (round 30) |
+  |-----------------|----------------|
+  | ![Run 7 start (round 1)](outputs/run7/round_001.png) | ![Run 7 end (round 30)](outputs/run7/round_030.png) |
+
+- **Run 8** (`outputs/run8/`, log in `outputs/conversation_log.json`; ruler + tool pixel counts + one-outline-shape rule):
+  - *Observed:* Hypothesis held—stopped at round 10 with `8/10` (`4, 5, 6, 6, 6, 6, 7, 5, 6, 8`), zero reverts, zero 0-pixel tool calls, and a clean tapered polygon tower, without increasing Critic prompt tokens (~1,100–1,150). Weak spot: the rocks shrank to a thin grey strip in the sea rather than a shore, which the Critic accepted.
+  - *Hypothesis & change:* Drawing directly on raw pixels still risks leftover fragments when objects move or duplicate. If we switch to an object-based canvas that renders from a named object dict, redrawing an object should replace it cleanly and keep element counts exact.
+
+  | Start (round 1) | End (round 10) |
+  |-----------------|----------------|
+  | ![Run 8 start (round 1)](outputs/run8/round_001.png) | ![Run 8 end (round 10)](outputs/run8/round_010.png) |
+
+- **Run 9** (`outputs/run9/`, object-list canvas; no log exported):
+  - *Observed:* Hypothesis held on cleanliness—zero leftovers and exact gull count (`2`). However, the Critic stopped at round 3 (earliest allowed) on a wide, stubby tower sitting on a flat grey slab—worse than round 1.
+  - *Next:* Repeated with `adk run --save_session` and no design changes to observe behavior over a longer run.
+
+  | Start (round 1) | End (round 3) |
+  |-----------------|---------------|
+  | ![Run 9 start (round 1)](outputs/run9/round_001.png) | ![Run 9 end (round 3)](outputs/run9/round_003.png) |
+
+- **Run 10** (`outputs/run10/`, repeated with `adk run --save_session`, no design changes):
+  - *Observed:* Zero reverts, zero leftovers, and 2 gulls across 25 rounds, but scores lingered at `6–7` (`4` once) as the Critic kept changing the composition under the vague one-sentence subject—then jumped from `6` to `10` even though round 24 still listed `"the rocks are a flat gray block rather than a shore"` and round 25 only darkened them.
+  - *Hypothesis & change:* If we add an explicit layout to `SUBJECT` and require `"Problems: none"` for scores `>= 8`, composition drift and premature high scores should stop. Orchestration also moved to ADK `Workflow`.
+
+  | Start (round 1) | End (round 25) |
+  |-----------------|----------------|
+  | ![Run 10 start (round 1)](outputs/run10/round_001.png) | ![Run 10 end (round 25)](outputs/run10/round_025.png) |
+
+- **Runs 11–12** (`run11/`, `run12/`, ADK `Workflow` + layout subject + `"Problems: none"` gate; Run 12 repeated on the same setup):
+  - *Observed:* Hypothesis held on orchestration, layout stability, and zero leftovers, but images looked like flat box diagrams (solid orange/blue fills), a whole sun floated in front of the horizon (`run11/round_019.png`), and in Run 12 the lantern cap was clipped away under `tower` (`round_007.png`). Also 6 tool calls per round wasn't enough to finish round 1.
+  - *Hypothesis & change:* If we add `draw_gradient` and `draw_polyline`, raise call limits to 16/10, enforce back-to-front order with separate names for protruding parts (`lantern`, `cap`), pass the object list to the Painter from round 2 onward, and cap flat rendering at `7/10`, round 1 should produce a complete, layered scene without flat boxes or clipping accidents.
+
+  | Run | Start (round 1) | End |
+  |-----|-----------------|-----|
+  | Run 11 | ![Run 11 start (round 1)](outputs/run11/round_001.png) | ![Run 11 end (round 19)](outputs/run11/round_019.png) |
+  | Run 12 | ![Run 12 start (round 1)](outputs/run12/round_001.png) | ![Run 12 end (round 7)](outputs/run12/round_007.png) |
+
+- **Run 13** (`outputs/run13/`, copied from ADK session artifacts; gradients, polylines, 16/10 calls, back-to-front + flat cap):
+  - *Observed:* Hypothesis held—stopped at round 10 with `Score: 8/10` (`7, 6, 7, 7, 7, 7, 7, 7, 7, 8`; 1 revert in round 6). Round 1 built the full layered scene (sky gradient, half sun cut by horizon, tapered striped tower, separate lantern and dark cap, layered rocks, 2 V-gulls). Rounds 4–9 stalled at `7/10` because the Critic saw low-contrast gradients as `"flat solid colors"`, until round 10 boosted gradient contrast (`#ff4500`→`#ffcc00` sky, `#4169e1`→`#000080` sea), resolving `Problems: none` and producing the cleanest image of all runs.
+  - *Next:* Repeated the exact same code in Run 14 to test run-to-run consistency.
+
+  | Start (round 1) | End (round 10) |
+  |-----------------|----------------|
+  | ![Run 13 start (round 1)](outputs/run13/round_001.png) | ![Run 13 end (round 10)](outputs/run13/round_010.png) |
+
+- **Run 14** (`outputs/round_001.png`–`outputs/round_030.png`; repeated with nothing changed):
+  - *Observed:* Rounds 1–10 again produced a strong layered scene, but the run hit the 30-round cap with 9 reverts (`8, 17, 18, 20, 22, 23, 25, 26, 30`) and scores stuck at `6–7/10`. In round 20, `draw_polygon("tower")` omitted its required `color` argument and errored, so the next call (`draw_rectangle("tower")` red stripe) became `tower`'s first filled shape and clipped the shaft to a floating 10px red bar; the failed redraw pattern recurred after reverts and left `round_030.png` without a tower shaft.
+  - *Next hypothesis (unimplemented):* If a failed base-shape call prevents subsequent sub-shape draws for that object from creating a broken clipping mask (or rolls back the partial object redraw), an argument typo won't destroy an existing object.
+
+  | Start (round 1) | End (round 30) |
+  |-----------------|----------------|
+  | ![Run 14 start (round 1)](outputs/round_001.png) | ![Run 14 end (round 30)](outputs/round_030.png) |
 
 ### Summary: what went well vs. what went wrong
 
 - **What went well:**
-  - ADK `Workflow` orchestration, per-round PNG saving, and state-driven context (`include_contents="none"`) ran reliably across 14 full runs up to 30 rounds.
-  - Multimodal vision with 4× upscaling, a coordinate ruler, BEFORE/AFTER comparison, and measured pixel deltas eliminated hallucinated "identical round" reverts and out-of-bounds coordinates.
-  - Named-object re-rendering, `draw_gradient`, `draw_polyline`, and back-to-front ordering enabled complete, layered scenes in round 1 (runs 13–14) with zero leftover fragments and exact element counts.
-  - Run 13 visibly improved from round 1 to round 10 (natural rock layering, stronger sky/sea gradients, refined gulls) and stopped cleanly at `8/10`.
+  - **Reliable loop & bounded context:** State-driven turns (`include_contents="none"`) and per-round PNG saving worked across all 14 runs, and once orchestration moved to ADK `Workflow` with code-gated `Score: N/10` stopping (Runs 11–14), the loop ran cleanly up to 30 rounds without the `stop_drawing` hangs seen in Run 2.
+  - **Grounded multimodal vision:** 4× nearest-neighbour upscaling, the 0–199 coordinate ruler, `BEFORE`/`AFTER` image pairs, and measured `changed_pixels` eliminated blur-induced hallucinations (Run 4), out-of-bounds 800px coordinates (Run 5), and false "identical" reverts (Run 5).
+  - **Object-based back-to-front rendering:** Named objects, `draw_gradient`, `draw_polyline`, and back-to-front ordering eliminated leftover redraw fragments (Runs 9–14), kept element counts exact, and enabled full layered scenes from round 1 onward (Runs 13–14).
+  - **Best result (Run 13):** Visibly improved from round 1 to round 10 (natural rock layering, stronger sky/sea gradients, refined gulls) and stopped cleanly at `8/10`.
 - **What went wrong / remaining weaknesses:**
-  - **First-shape clipping fragility (run 14):** if the first shape call for a named object fails validation (e.g. missing `color` on `draw_polygon("tower")`), the next detail call (`draw_rectangle`) becomes the clipping base and destroys the object.
-  - **Subtle-change blindness:** Gemma 4 31B still misses low-contrast gradients (stalling run 13 for 6 rounds) and small pixel edits on a 200×200 canvas, leading to repeated zero-progress rounds or reverts.
-  - **Run-to-run variance:** identical prompts and tools produced the best result in run 13 (10 rounds, `8/10`) and a degraded 30-round cap in run 14.
+  - **First-shape clipping fragility (still open in `canvas.py`):** Because `objects[name]` is initialized on the first *valid* call in a round, if the base shape call fails validation (e.g., missing `color` on `draw_polygon("tower")` in Run 14 round 20), the next detail call (`draw_rectangle`) becomes the clipping base and collapses the object.
+  - **Subtle-change blindness:** Gemma 4 31B misses low-contrast gradients (stalling Run 13 for 6 rounds) and small pixel edits on a 200×200 canvas, leading to repeated zero-progress rounds or reverts even with `NO_CHANGE_NOTICE`.
+  - **High run-to-run variance:** Identical prompts and tools produced the best result in Run 13 (10 rounds, `8/10`, 1 revert) and hit the 30-round cap with 9 reverts in Run 14.
