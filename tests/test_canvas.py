@@ -196,3 +196,87 @@ def test_whitespace_color_and_delete_name_trimmed():
     c = ctx("o9")
     assert "Error" not in canvas.draw_gradient("sky", 0, 0, 10, 10, " #ff8800 ", " navy ", c)
     assert "Deleted 'sky'" in canvas.delete_object(" sky ", c)
+
+
+def test_failed_validation_locks_existing_object_for_round():
+    for sid, fail_call in [
+        ("f1a", lambda c: canvas.draw_rectangle("tower", 40, 40, 60, 120, "notacolor", True, c)),
+        ("f1b", lambda c: canvas.draw_polygon("tower", [40, 40, 60, 40], "white", True, c)),
+        ("f1c", lambda c: canvas.draw_polyline("tower", [40, 40], "white", 2, c)),
+        ("f1d", lambda c: canvas.draw_gradient("tower", 40, 40, 60, 120, "white", "notacolor", c)),
+    ]:
+        c = ctx(sid)
+        canvas.draw_rectangle("tower", 40, 40, 60, 120, "blue", True, c)
+        before = canvas.canvas_png(sid)
+        canvas.snapshot(sid)
+        assert "Error" in fail_call(c)
+        followup = canvas.draw_rectangle("tower", 40, 60, 60, 70, "red", True, c)
+        assert "Error" in followup and "tower" in followup and "left unchanged this round" in followup
+        assert canvas.canvas_png(sid) == before
+
+
+def test_failed_first_draw_on_new_object_prevents_partial_creation():
+    c = ctx("f2")
+    assert "Error" in canvas.draw_polygon("tower", [10, 10, 20, 20], "white", True, c)
+    followup = canvas.draw_rectangle("tower", 10, 10, 30, 30, "red", True, c)
+    assert "Error" in followup and "left unchanged this round" in followup
+    assert canvas.object_list("f2") == "(no objects)"
+
+
+def test_other_objects_remain_drawable_when_one_is_locked():
+    c = ctx("f3")
+    canvas.draw_rectangle("tower", 40, 40, 60, 120, "blue", True, c)
+    canvas.snapshot("f3")
+    assert "Error" in canvas.draw_rectangle("tower", 40, 40, 60, 120, "badcolor", True, c)
+    assert "Error" not in canvas.draw_line("gull_1", 10, 10, 20, 15, "black", 2, c)
+    assert "gull_1" in canvas.object_list("f3")
+
+
+def test_lock_resets_on_snapshot_and_restore():
+    c = ctx("f4")
+    canvas.draw_rectangle("tower", 40, 40, 60, 120, "blue", True, c)
+    canvas.snapshot("f4")
+    canvas.mark_failed("f4", "tower")
+    assert "Error" in canvas.draw_rectangle("tower", 40, 40, 60, 120, "red", True, c)
+    assert canvas.restore("f4")
+    assert "Error" not in canvas.draw_rectangle("tower", 40, 40, 60, 120, "green", True, c)
+    assert canvas.get_canvas("f4").getpixel((50, 80)) == (0, 128, 0)
+
+    canvas.snapshot("f4")
+    canvas.mark_failed("f4", "tower")
+    assert "Error" in canvas.draw_rectangle("tower", 40, 40, 60, 120, "red", True, c)
+    canvas.snapshot("f4")
+    assert "Error" not in canvas.draw_rectangle("tower", 40, 40, 60, 120, "red", True, c)
+    assert canvas.get_canvas("f4").getpixel((50, 80)) == (255, 0, 0)
+
+
+def test_detail_failure_after_valid_base_does_not_lock_object():
+    c = ctx("f5")
+    canvas.draw_rectangle("tower", 40, 40, 60, 120, "blue", True, c)
+    canvas.snapshot("f5")
+    assert "Error" not in canvas.draw_rectangle("tower", 40, 40, 60, 120, "white", True, c)
+    assert "Error" in canvas.draw_rectangle("tower", 40, 60, 60, 70, "badcolor", True, c)
+    assert "Error" not in canvas.draw_rectangle("tower", 40, 60, 60, 70, "red", True, c)
+    assert canvas.get_canvas("f5").getpixel((50, 65)) == (255, 0, 0)
+
+
+def test_delete_object_error_does_not_lock_and_valid_delete_clears_lock():
+    c = ctx("f6")
+    assert "Error" in canvas.delete_object("tower", c)
+    assert "Error" not in canvas.draw_rectangle("tower", 40, 40, 60, 120, "blue", True, c)
+    canvas.snapshot("f6")
+    canvas.mark_failed("f6", "tower")
+    assert "Deleted 'tower'" in canvas.delete_object("tower", c)
+    assert "Error" not in canvas.draw_rectangle("tower", 40, 40, 60, 120, "red", True, c)
+    assert canvas.get_canvas("f6").getpixel((50, 80)) == (255, 0, 0)
+
+
+def test_failed_locks_isolated_per_session_and_ignore_blank_or_non_string():
+    ca, cb = ctx("f7a"), ctx("f7b")
+    canvas.mark_failed("f7a", "tower")
+    assert "Error" in canvas.draw_rectangle("tower", 10, 10, 20, 20, "red", True, ca)
+    assert "Error" not in canvas.draw_rectangle("tower", 10, 10, 20, 20, "red", True, cb)
+
+    for bad_name in ("", "   ", None, 123):
+        canvas.mark_failed("f7b", bad_name)  # must not raise or lock anything
+    assert "Error" not in canvas.draw_rectangle("other", 30, 30, 40, 40, "blue", True, cb)

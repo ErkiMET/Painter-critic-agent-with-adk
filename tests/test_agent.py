@@ -3,6 +3,7 @@ import io
 from types import SimpleNamespace
 
 from google.adk.models.llm_request import LlmRequest
+from google.adk.tools import FunctionTool
 from PIL import Image
 
 from painter_critic import agent, canvas, prompts
@@ -138,3 +139,53 @@ def test_critic_gets_object_list():
     canvas.fill_background("sky", "orange", c)
     canvas.draw_line("gull_1", 20, 20, 30, 25, "white", 2, c)
     assert "sky: x 0-199, y 0-199\ngull_1: x" in critic_texts(c)
+
+
+def test_painter_wires_guard_failed_draw_callback():
+    assert agent.painter.after_tool_callback is agent.guard_failed_draw
+
+
+def test_guard_failed_draw_blocks_stripe_after_missing_color_in_adk_tool():
+    c = ctx("p9", {"round": 1})
+    agent.start_painter_turn(c)
+    canvas.draw_polygon("tower", [90, 40, 110, 40, 120, 130, 80, 130], "white", True, c)
+    before = canvas.canvas_png("p9")
+
+    c.state["round"] = 2
+    agent.start_painter_turn(c)
+    poly_tool = FunctionTool(canvas.draw_polygon)
+    bad_args = {"name": "tower", "points": [90, 40, 110, 40, 120, 130, 80, 130], "filled": True}
+    resp = asyncio.run(poly_tool.run_async(args=bad_args, tool_context=c))
+    assert isinstance(resp, dict) and "error" in resp
+    assert agent.guard_failed_draw(poly_tool, bad_args, c, resp) is None
+
+    followup = canvas.draw_rectangle("tower", 80, 60, 120, 70, "red", True, c)
+    assert "Error" in followup and "tower" in followup and "left unchanged this round" in followup
+    assert canvas.canvas_png("p9") == before
+
+
+def test_guard_failed_draw_edge_cases():
+    c = ctx("p10", {"round": 1})
+    agent.start_painter_turn(c)
+    draw_tool = SimpleNamespace(name="draw_rectangle")
+    delete_tool = SimpleNamespace(name="delete_object")
+
+    # delete_object errors must not lock the object
+    assert agent.guard_failed_draw(delete_tool, {"name": "tower"}, c, "Error: no object named 'tower'.") is None
+    assert "Error" not in canvas.draw_rectangle("tower", 10, 10, 30, 30, "blue", True, c)
+
+    # successful responses must not lock the object
+    agent.start_painter_turn(c)
+    assert agent.guard_failed_draw(draw_tool, {"name": "tower"}, c, "Drew filled red rectangle.") is None
+    assert agent.guard_failed_draw(draw_tool, {"name": "tower"}, c, {"result": "ok"}) is None
+    assert "Error" not in canvas.draw_rectangle("tower", 10, 10, 30, 30, "green", True, c)
+
+    # missing, blank, or non-string names must not raise or lock anything
+    agent.start_painter_turn(c)
+    for bad_args in ({}, {"name": ""}, {"name": "   "}, {"name": None}, {"name": 42}):
+        assert agent.guard_failed_draw(draw_tool, bad_args, c, {"error": "bad args"}) is None
+    assert "Error" not in canvas.draw_rectangle("other", 50, 50, 60, 60, "red", True, c)
+
+    # "Error:" string response on a drawing tool locks the object
+    assert agent.guard_failed_draw(draw_tool, {"name": "tower"}, c, "Error: invalid color 'bad'.") is None
+    assert "left unchanged this round" in canvas.draw_rectangle("tower", 10, 10, 30, 30, "red", True, c)

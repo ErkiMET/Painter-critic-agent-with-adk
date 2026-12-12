@@ -18,7 +18,7 @@ from google.adk.tools import ToolContext
 from google.adk.workflow import START, Workflow
 from google.genai import types
 
-from .canvas import DRAWING_TOOLS, canvas_png, changed_pixels, object_list, restore, snapshot, snapshot_png
+from .canvas import DRAWING_TOOLS, canvas_png, changed_pixels, mark_failed, object_list, restore, snapshot, snapshot_png
 from .prompts import CRITIC_INSTRUCTION, NO_CHANGE_NOTICE, PAINTER_INSTRUCTION
 
 MAX_ROUNDS = 30
@@ -43,6 +43,23 @@ def start_painter_turn(callback_context: CallbackContext):
     if "round" not in callback_context.state:
         callback_context.state["round"] = 1
     snapshot(callback_context.session.id)
+
+
+def guard_failed_draw(tool, args: dict, tool_context: ToolContext, tool_response) -> None:
+    """Marks a target object failed for the round when a drawing tool returns an error.
+
+    Ignores `delete_object`, non-error responses, and missing, non-string, or blank `name` args.
+    Always returns `None` so ADK forwards `tool_response` unchanged.
+    """
+    if getattr(tool, "name", None) == "delete_object":
+        return None
+    is_error = (
+        (isinstance(tool_response, dict) and "error" in tool_response)
+        or (isinstance(tool_response, str) and tool_response.startswith("Error:"))
+    )
+    if is_error and isinstance(args, dict):
+        mark_failed(tool_context.session.id, args.get("name"))
+    return None
 
 
 def inject_canvas(callback_context: CallbackContext, llm_request: LlmRequest):
@@ -109,6 +126,7 @@ painter = LlmAgent(
     include_contents="none",
     before_agent_callback=start_painter_turn,
     before_model_callback=inject_canvas,
+    after_tool_callback=guard_failed_draw,
     after_agent_callback=save_round_image,
 )
 

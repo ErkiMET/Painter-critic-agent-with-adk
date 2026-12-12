@@ -15,6 +15,21 @@ _canvases: dict[str, Image.Image] = {}
 _snapshots: dict[str, dict[str, list]] = {}
 # Names drawn since the last snapshot: the first draw of a name per round replaces the object.
 _drawn: dict[str, set[str]] = {}
+# Names whose first draw failed this round: locked until snapshot/restore so detail shapes can't replace the base.
+_failed: dict[str, set[str]] = {}
+
+
+def mark_failed(session_id: str, name: str) -> None:
+    """Locks an object name for the rest of the round after a failed base draw.
+
+    No-op if `name` is not a non-blank string or has already been validly drawn this round.
+    Locks are isolated per `session_id`, idempotent, and reset on `snapshot()` or `restore()`.
+    """
+    if not isinstance(name, str) or not name.strip():
+        return
+    normalized = name.strip()
+    if normalized not in _drawn.get(session_id, set()):
+        _failed.setdefault(session_id, set()).add(normalized)
 
 
 def get_canvas(session_id: str) -> Image.Image:
@@ -94,6 +109,7 @@ def _copy(objects: dict[str, list]) -> dict[str, list]:
 def snapshot(session_id: str) -> None:
     _snapshots[session_id] = _copy(_objects.get(session_id, {}))
     _drawn[session_id] = set()
+    _failed[session_id] = set()
 
 
 def _snapshot_canvas(session_id: str) -> Image.Image:
@@ -120,6 +136,7 @@ def restore(session_id: str) -> bool:
     if session_id not in _snapshots:
         return False
     _objects[session_id] = _copy(_snapshots[session_id])
+    _failed[session_id] = set()
     _rerender(session_id)
     return True
 
@@ -136,11 +153,14 @@ def _box(x1: int, y1: int, x2: int, y2: int) -> list[int]:
 def _draw(tool_context: ToolContext, name: str, color: str, paint, done: str, clips: bool = False) -> str:
     if not name or not name.strip():
         return "Error: name is required, e.g. 'tower' or 'gull_1'."
+    sid, name = tool_context.session.id, name.strip()
+    if name in _failed.get(sid, set()):
+        return f"Error: '{name}' was left unchanged this round after an earlier draw failed; redraw it next round."
     try:
         rgb = ImageColor.getrgb(color.strip())
     except ValueError:
+        mark_failed(sid, name)
         return f"Error: invalid color '{color}'. Use a hex like '#ff8800' or a name like 'navy'."
-    sid, name = tool_context.session.id, name.strip()
     before = get_canvas(sid)
     objects, drawn = _objects.setdefault(sid, {}), _drawn.setdefault(sid, set())
     if name not in drawn:  # first draw this round: replace, keeping the object's place in the list
@@ -173,6 +193,7 @@ def delete_object(name: str, tool_context: ToolContext) -> str:
     before = get_canvas(sid)
     del objects[name]
     _drawn.get(sid, set()).discard(name)
+    _failed.get(sid, set()).discard(name)
     return _apply(sid, before, f"Deleted '{name}'.")
 
 
@@ -233,6 +254,7 @@ def draw_polygon(name: str, points: list[int], color: str, filled: bool, tool_co
         filled: True for a solid polygon, False for an outline.
     """
     if len(points) < 6 or len(points) % 2:
+        mark_failed(tool_context.session.id, name)
         return "Error: points must be a flat list of at least 3 (x, y) pairs, e.g. [10, 10, 50, 10, 30, 40]."
     pts = [(_c(points[i]), _c(points[i + 1])) for i in range(0, len(points), 2)]
     return _draw(tool_context, name, color, lambda d, c: d.polygon(pts, fill=c if filled else None, outline=c, width=2),
@@ -250,6 +272,7 @@ def draw_polyline(name: str, points: list[int], color: str, width: int, tool_con
         width: Line thickness in pixels, 1-20.
     """
     if len(points) < 4 or len(points) % 2:
+        mark_failed(tool_context.session.id, name)
         return "Error: points must be a flat list of at least 2 (x, y) pairs, e.g. [130, 35, 136, 40, 142, 35]."
     pts = [(_c(points[i]), _c(points[i + 1])) for i in range(0, len(points), 2)]
     w = max(1, min(20, int(width)))
@@ -271,6 +294,7 @@ def draw_gradient(name: str, x1: int, y1: int, x2: int, y2: int, top_color: str,
     try:
         bottom = ImageColor.getrgb(bottom_color.strip())
     except ValueError:
+        mark_failed(tool_context.session.id, name)
         return f"Error: invalid color '{bottom_color}'. Use a hex like '#ff8800' or a name like 'navy'."
     box = _box(x1, y1, x2, y2)
     span = max(1, box[3] - box[1])
